@@ -1,17 +1,23 @@
 //! Kick: the channel's ids from Kick's site, then its chat and events over
-//! Pusher (Kick's public app key), like Theater Reader's parsers/kick.py.
+//! Kick's realtime server (Centrifugo, since December 2026: Pusher's app key
+//! no longer answers). A guest token from Kick's site opens it; the channels
+//! and the events in them are the ones Pusher carried.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use super::{Backoff, Link, Platform, Sink};
 
-const PUSHER: &str = "wss://ws-us2.pusher.com/app/32cbd69e4b950bf97679?protocol=7&client=js&version=8.4.0&flash=false";
+/// Where Kick's site asks for its realtime server and a guest token
+const REALTIME_API: &str = "https://web.kick.com/api/v1/realtime";
+/// The server when Kick's site doesn't say which one
+const REALTIME_DEFAULT: &str = "wss://realtime.us-east-1.platform.kick.com/connection/websocket";
 const BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 /// Channel name → its picture
@@ -90,10 +96,72 @@ async fn ids(channel: &str) -> Result<(u64, u64), String> {
     Err(format!("couldn't read Kick channel '{}' (is the name right?)", channel))
 }
 
+/// A POST to Kick's realtime API, the way Kick's site makes it
+async fn realtime_post(path: &str, body: Value) -> Result<Value, String> {
+    let resp = super::http()
+        .post(format!("{}/{}", REALTIME_API, path))
+        .header("Accept", "application/json")
+        .header("X-App-Platform", "web")
+        .header("Referer", "https://kick.com/")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Kick's realtime API: {}", e))?;
+    let status = resp.status();
+    let v = resp.json::<Value>().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(format!("Kick's realtime API said {} to {}", status.as_u16(), path));
+    }
+    Ok(v)
+}
+
+/// The realtime server Kick's site gives this client
+async fn realtime_url(client_id: &str) -> String {
+    let body = json!({
+        "client": { "id": client_id, "type": "web" },
+        "capabilities": { "accepted_providers": [{ "provider": "centrifugo" }] },
+    });
+    let Ok(v) = realtime_post("connection", body).await else { return REALTIME_DEFAULT.into() };
+    server_url(&v).unwrap_or_else(|| REALTIME_DEFAULT.into())
+}
+
+/// The Centrifugo server's address in Kick's answer to `connection`
+fn server_url(v: &Value) -> Option<String> {
+    v["data"]["connections"].as_array()?.iter().find(|c| c["provider"] == "centrifugo")?["credentials"]["url"]
+        .as_str()
+        .filter(|u| u.starts_with("wss://"))
+        .map(str::to_string)
+}
+
+/// A guest token for this client: it opens the connection, and a new one
+/// keeps it open past the token's lifetime
+async fn guest_token(client_id: &str) -> Result<String, String> {
+    let v = realtime_post("auth/connection", json!({ "client_id": client_id })).await?;
+    v["data"]["token"].as_str().map(str::to_string).ok_or_else(|| "Kick gave no chat token".into())
+}
+
+/// One Centrifugo command, numbered
+fn command(id: u64, name: &str, body: Value) -> Message {
+    let mut c = Map::new();
+    c.insert(name.into(), body);
+    c.insert("id".into(), Value::from(id));
+    Message::text(Value::Object(c).to_string())
+}
+
 async fn once(channel: &str, sink: &Sink, backoff: &mut Backoff) -> Result<(), String> {
     let (chat_id, chan_id) = ids(channel).await?;
-    let (ws, _) = tokio_tungstenite::connect_async(PUSHER).await.map_err(|e| e.to_string())?;
+    let client_id = super::new_msg_id();
+    let url = realtime_url(&client_id).await;
+    let token = guest_token(&client_id).await?;
+
+    let mut request = url.as_str().into_client_request().map_err(|e| e.to_string())?;
+    request.headers_mut().insert("Origin", "https://kick.com".parse().unwrap());
+    request.headers_mut().insert("User-Agent", BROWSER.parse().unwrap());
+    let (ws, _) = tokio_tungstenite::connect_async(request).await.map_err(|e| e.to_string())?;
     let (mut write, mut read) = ws.split();
+
+    let mut next_id = 1u64;
+    write.send(command(next_id, "connect", json!({ "token": token, "name": "js" }))).await.map_err(|e| e.to_string())?;
     for topic in [
         format!("chatrooms.{}.v2", chat_id),
         format!("chatroom_{}", chat_id),
@@ -101,32 +169,102 @@ async fn once(channel: &str, sink: &Sink, backoff: &mut Backoff) -> Result<(), S
         format!("channel.{}", chan_id),
         format!("channel_{}", chan_id),
     ] {
-        let subscribe = json!({ "event": "pusher:subscribe", "data": { "auth": "", "channel": topic } });
-        write.send(Message::text(subscribe.to_string())).await.map_err(|e| e.to_string())?;
+        next_id += 1;
+        write.send(command(next_id, "subscribe", json!({ "channel": topic, "flag": 1 }))).await.map_err(|e| e.to_string())?;
     }
-    sink.link("chat", Link::Connected);
-    backoff.reset();
+
+    // When to fetch a new token: a minute before the server's ttl runs out
+    let mut refresh_at: Option<Instant> = None;
+    let mut connected = false;
     loop {
-        // Pusher pings after 2 minutes of quiet
-        let next = tokio::time::timeout(Duration::from_secs(200), read.next()).await.map_err(|_| "nothing heard for too long")?;
+        // The server pings every 25 s
+        let wait = refresh_at
+            .map(|at| at.saturating_duration_since(Instant::now()).min(Duration::from_secs(60)))
+            .unwrap_or(Duration::from_secs(60));
+        let next = match tokio::time::timeout(wait, read.next()).await {
+            Ok(n) => n,
+            Err(_) if refresh_at.is_some_and(|at| Instant::now() >= at) => {
+                next_id += 1;
+                let token = guest_token(&client_id).await?;
+                write.send(command(next_id, "refresh", json!({ "token": token })))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                refresh_at = None;
+                continue;
+            }
+            Err(_) => return Err("nothing heard for too long".into()),
+        };
         let text = match next {
             Some(Ok(Message::Text(t))) => t.to_string(),
             Some(Ok(Message::Close(_))) | None => return Ok(()),
             Some(Ok(_)) => continue,
             Some(Err(e)) => return Err(e.to_string()),
         };
-        if text.contains("\"pusher:ping\"") {
-            write.send(Message::text(r#"{"event":"pusher:pong","data":{}}"#)).await.map_err(|e| e.to_string())?;
-            continue;
-        }
-        if text.contains("pusher:error") || text.contains("subscription_error") {
-            crate::log(&format!("[Reader] Kick '{}': {}", channel, text));
-            continue;
-        }
-        if let Some((event, trigger, data)) = parse_frame(&text) {
-            sink.send(Platform::Kick, channel, &event, trigger, data);
+        // Several replies can come in one message, a line each
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            match reply(line) {
+                Reply::Ping => write.send(Message::text("{}")).await.map_err(|e| e.to_string())?,
+                Reply::Connected { ttl } | Reply::Refreshed { ttl } => {
+                    refresh_at = ttl.map(|t| Instant::now() + Duration::from_secs(t.saturating_sub(60).max(30)));
+                    if !connected {
+                        connected = true;
+                        sink.link("chat", Link::Connected);
+                        backoff.reset();
+                    }
+                }
+                Reply::Event(frame) => {
+                    if let Some((event, trigger, data)) = parse_frame(&frame) {
+                        sink.send(Platform::Kick, channel, &event, trigger, data);
+                    }
+                }
+                Reply::Error(e) if !connected => return Err(format!("Kick refused the chat connection: {}", e)),
+                Reply::Error(e) => crate::log(&format!("[Reader] Kick '{}': {}", channel, e)),
+                Reply::Closed(why) => return Err(format!("Kick closed the chat: {}", why)),
+                Reply::Other => {}
+            }
         }
     }
+}
+
+/// What one line from Kick's realtime server says
+#[derive(Debug, PartialEq)]
+enum Reply {
+    /// `{}`: answered with `{}`
+    Ping,
+    /// The token was taken; `ttl` is how long it lasts, in seconds
+    Connected { ttl: Option<u64> },
+    Refreshed { ttl: Option<u64> },
+    /// A channel's event, as the `{"event", "data"}` frame Pusher used to send
+    Event(String),
+    Error(String),
+    Closed(String),
+    Other,
+}
+
+fn reply(line: &str) -> Reply {
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return Reply::Other };
+    let Some(o) = v.as_object() else { return Reply::Other };
+    if o.is_empty() {
+        return Reply::Ping;
+    }
+    if let Some(e) = o.get("error") {
+        return Reply::Error(format!("{} ({})", e["message"].as_str().unwrap_or("error"), e["code"]));
+    }
+    if let Some(c) = o.get("connect") {
+        return Reply::Connected { ttl: c["ttl"].as_u64().filter(|_| c["expires"] == true) };
+    }
+    if let Some(r) = o.get("refresh") {
+        return Reply::Refreshed { ttl: r["ttl"].as_u64().filter(|_| r["expires"] == true) };
+    }
+    if let Some(d) = o.get("disconnect") {
+        return Reply::Closed(d["reason"].as_str().unwrap_or("disconnected").to_string());
+    }
+    if let Some(data) = o.get("push").and_then(|p| p.get("pub")).and_then(|p| p.get("data")) {
+        if data.get("event").is_some() {
+            return Reply::Event(data.to_string());
+        }
+    }
+    Reply::Other
 }
 
 /// Events Theater Reader knew but made nothing of: "Kick other"
@@ -145,7 +283,9 @@ fn text_of(v: &Value) -> Option<String> {
     v.as_str().map(str::to_string)
 }
 
-/// A Pusher frame as Theater Reader's parse_frame: (event, trigger, data)
+/// An event frame (`{"event", "data"}`, as Pusher sent them and Kick's
+/// realtime server still wraps them) as Theater Reader's parse_frame:
+/// (event, trigger, data)
 pub fn parse_frame(frame: &str) -> Option<(String, String, Map<String, Value>)> {
     let d: Value = serde_json::from_str(frame).ok()?;
     let full_name = d["event"].as_str()?;
@@ -328,6 +468,42 @@ mod tests {
         assert_eq!(event, "Kick follow");
         assert_eq!(data["username"], "Fan");
         assert!(parse_frame(&frame("FollowersUpdated", json!({ "followersCount": 9, "followed": false }))).is_none());
+    }
+
+    /// Lines as Kick's realtime server sent them on 2026-12-18
+    #[test]
+    fn the_realtime_servers_lines() {
+        assert_eq!(reply("{}"), Reply::Ping);
+        assert_eq!(
+            reply(r#"{"id":1,"connect":{"client":"ae07788d","version":"6.9.7 PRO","expires":true,"ttl":2699,"ping":25,"pong":true}}"#),
+            Reply::Connected { ttl: Some(2699) }
+        );
+        assert_eq!(reply(r#"{"id":3,"connect":{"client":"x","version":"6.9.7 PRO"}}"#), Reply::Connected { ttl: None });
+        assert_eq!(reply(r#"{"id":9,"refresh":{"client":"x","expires":true,"ttl":2700}}"#), Reply::Refreshed { ttl: Some(2700) });
+        assert_eq!(reply(r#"{"id":6,"subscribe":{}}"#), Reply::Other);
+        assert!(matches!(reply(r#"{"id":1,"error":{"code":109,"message":"token expired"}}"#), Reply::Error(e) if e.contains("token expired")));
+        assert!(matches!(reply(r#"{"disconnect":{"code":3005,"reason":"stale"}}"#), Reply::Closed(r) if r == "stale"));
+
+        let chat = r##"{"push":{"channel":"chatrooms.3387100.v2","pub":{"data":{"event":"App\\Events\\ChatMessageEvent","data":"{\"id\":\"01a2\",\"chatroom_id\":3387100,\"content\":\"hello\",\"type\":\"message\",\"sender\":{\"id\":3463494,\"username\":\"Mortygotvr\",\"slug\":\"mortygotvr\",\"identity\":{\"color\":\"#1475E1\",\"badges\":[{\"type\":\"broadcaster\",\"text\":\"Broadcaster\",\"sort_order\":13}],\"badges_v2\":[]}}}"},"tags":{"event":"App\\Events\\ChatMessageEvent"}}}}"##;
+        let Reply::Event(frame) = reply(chat) else { panic!("not an event") };
+        let (event, _, data) = parse_frame(&frame).unwrap();
+        assert_eq!(event, "Kick chat");
+        assert_eq!(data["username"], "Mortygotvr");
+        assert_eq!(data["message"], "hello");
+        assert_eq!(data["badges"], "[BROADCASTER]");
+
+        let redeem = r##"{"push":{"channel":"chatroom_3387100","pub":{"data":{"event":"RewardRedeemedEvent","data":"{\"reward_title\":\"NOMNOMNOM!\",\"user_id\":3463494,\"channel_id\":3395313,\"username\":\"Mortygotvr\",\"user_input\":\"\",\"reward_background_color\":\"#E9113C\"}"},"tags":{"event":"RewardRedeemedEvent"}}}}"##;
+        let Reply::Event(frame) = reply(redeem) else { panic!("not an event") };
+        let (_, trigger, data) = parse_frame(&frame).unwrap();
+        assert_eq!(trigger, "Kick redeem NOMNOMNOM!");
+        assert_eq!(data["username"], "Mortygotvr");
+    }
+
+    #[test]
+    fn the_server_kick_gives() {
+        let v = json!({"data":{"connections":[{"credentials":{"url":"wss://realtime.us-west-2.platform.kick.com/connection/websocket"},"provider":"centrifugo"}],"mode":"websocket"},"message":"success"});
+        assert_eq!(server_url(&v).as_deref(), Some("wss://realtime.us-west-2.platform.kick.com/connection/websocket"));
+        assert_eq!(server_url(&json!({"data":{"connections":[{"provider":"pusher","credentials":{}}]}})), None);
     }
 
     #[test]
