@@ -136,6 +136,9 @@ pub fn messages(event: &RawEvent, options: &Options, msg_id: &str, avatar: Optio
                 Platform::Twitch => {
                     line["badges"] = Value::from(text(&data, "badges_html").unwrap_or(""));
                     line["color"] = Value::from(text(&data, "color").unwrap_or(""));
+                    if let Some(gifs) = data.get("gifs") {
+                        line["gifs"] = gifs.clone();
+                    }
                 }
                 Platform::Kick => {
                     line["badges"] = Value::from(text(&data, "badges").unwrap_or(""));
@@ -335,6 +338,9 @@ mod tests {
             "avatar": "https://static-cdn.jtvnw.net/a.png"
         }));
         assert_eq!(out[1]["payload"]["trigger"], "Twitch mortygotvr chat");
+        let gifs = json!([{ "text": "[Yay GIF]", "url": "https://media4.giphy.com/a.gif" }]);
+        let gif = raw(Platform::Twitch, "m", "Twitch chat", "Twitch chat", json!({"username": "Mo", "message": "[Yay GIF]", "gifs": gifs}));
+        assert_eq!(messages(&gif, &on(), "id", None)[0]["gifs"], gifs);
         let yt = raw(Platform::YouTube, "@me", "chat_message", "YouTube Chat", json!({"username": "A", "author": "A", "message": "yo"}));
         assert_eq!(messages(&yt, &on(), "id", None)[0]["source"], "Youtube");
     }

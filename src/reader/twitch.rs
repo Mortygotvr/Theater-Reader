@@ -262,6 +262,26 @@ pub fn emotes_text(text: &str, tag: &str) -> String {
     chars.into_iter().collect()
 }
 
+/// A message's GIFs, in order: [{ "text": the words that stand for one in the
+/// message, "url": GIPHY's }]. The tag: `start-end|id|url,…`, in characters.
+/// The words stay in the message, for whoever doesn't show GIFs.
+pub fn gifs_of(text: &str, tag: &str) -> Vec<Value> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut found: Vec<(usize, Value)> = tag
+        .split(',')
+        .filter_map(|gif| {
+            let mut fields = gif.splitn(3, '|');
+            let (place, _id, url) = (fields.next()?, fields.next()?, fields.next()?);
+            let (a, b) = place.split_once('-')?;
+            let (a, b) = (a.parse::<usize>().ok()?, b.parse::<usize>().ok()?);
+            let words: String = chars.get(a..=b)?.iter().collect();
+            (!words.is_empty() && url.starts_with("https://")).then(|| (a, json!({ "text": words, "url": url })))
+        })
+        .collect();
+    found.sort_by_key(|(start, _)| *start);
+    found.into_iter().map(|(_, gif)| gif).collect()
+}
+
 /// A chat line as Theater Reader's parse_frame: (event, trigger, data)
 pub fn parse_irc(line: &str, badge_db: &HashMap<String, HashMap<String, String>>) -> Option<(String, String, Map<String, Value>)> {
     let mut rest = line.trim();
@@ -310,6 +330,7 @@ pub fn parse_irc(line: &str, badge_db: &HashMap<String, HashMap<String, String>>
                 .or_else(|| prefix.map(|p| p.split('!').next().unwrap_or(p).to_string()))
                 .unwrap_or_else(|| "Unknown".into());
             let message = emotes_text(text.unwrap_or(""), tags.get("emotes").map(String::as_str).unwrap_or(""));
+            let gifs = gifs_of(text.unwrap_or(""), tags.get("gifs").map(String::as_str).unwrap_or(""));
             let subscriber = raw_badges.contains("subscriber") || raw_badges.contains("founder") || tag("subscriber") == Some("1");
             let is_mod = tag("mod") == Some("1") || raw_badges.contains("moderator") || raw_badges.contains("broadcaster");
             let is_vip = raw_badges.contains("vip");
@@ -319,6 +340,9 @@ pub fn parse_irc(line: &str, badge_db: &HashMap<String, HashMap<String, String>>
                 data.insert("user".into(), Value::from(user.clone()));
                 data.insert("message".into(), Value::from(message.clone()));
                 data.insert("badges_html".into(), Value::from(badges.clone()));
+                if !gifs.is_empty() {
+                    data.insert("gifs".into(), Value::from(gifs.clone()));
+                }
                 data.insert("subscriber".into(), Value::from(subscriber));
                 data.insert("mod".into(), Value::from(is_mod));
                 data.insert("vip".into(), Value::from(is_vip));
@@ -571,6 +595,19 @@ mod tests {
         assert_eq!(data["mod"], true);
         assert_eq!(data["room_id"], "111");
         assert_eq!(data["is_shared_chat"], false);
+    }
+
+    #[test]
+    fn a_chat_lines_gifs() {
+        // Twitch's own example (dev.twitch.tv/docs/chat/irc), words before it
+        let url = "https://media4.giphy.com/media/joSNxeswxuc74Juo8X/giphy.gif?cid=095d&ep=v1_gifs_trending&rid=giphy.gif&ct=g";
+        let line = format!("@badges=subscriber/0;display-name=TwitchDev;emotes=;gifs=3-36|joSNxeswxuc74Juo8X|{};room-id=1 :t!t@t.tmi.twitch.tv PRIVMSG #twitch :é! [Y A Y Yes GIF by Djemilah Birnie]", url);
+        let (_, _, data) = parse_irc(&line, &no_badges()).unwrap();
+        assert_eq!(data["message"], "é! [Y A Y Yes GIF by Djemilah Birnie]", "the words stay");
+        assert_eq!(data["gifs"], json!([{ "text": "[Y A Y Yes GIF by Djemilah Birnie]", "url": url }]));
+
+        assert_eq!(gifs_of("ab", "1-1|x|https://b,0-0|y|https://a"), [json!({"text": "a", "url": "https://a"}), json!({"text": "b", "url": "https://b"})], "in order");
+        assert!(gifs_of("ab", "").is_empty() && gifs_of("ab", "0-9|x|https://a").is_empty() && gifs_of("ab", "1-0|x|https://a,junk").is_empty());
     }
 
     #[test]
